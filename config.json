@@ -1,0 +1,93 @@
+{
+  "poll_interval": 0.01,
+  "confidence": 0.82,
+  "slot_confidence": 0.9,
+  "slot_color_std_threshold": 18.0,
+  "drag_duration": 0.15,
+  "switch_cooldown_sec": 0.05,
+  "refill_cooldown_sec": 1.2,
+  "respawn_wait_sec": 1.5,
+  "inventory_toggle_key": null,
+  "auto_activate_first_slot": true,
+  "wave_check": {
+    "template": null,
+    "region": [
+      1245,
+      255,
+      120,
+      90
+    ],
+    "confidence": 0.72
+  },
+  "respawn_check": {
+    "template": null,
+    "region": [
+      430,
+      280,
+      500,
+      160
+    ],
+    "confidence": 0.75
+  },
+  "inventory": {
+    "template": "assets/shield_inventory.png",
+    "region": [
+      270,
+      540,
+      840,
+      200
+    ],
+    "confidence": 0.8
+  },
+  "slot_template": "assets/shield_slot.png",
+  "slot_keys": [
+    "1",
+    "2",
+    "3",
+    "4"
+  ],
+  "slot_regions": [
+    [
+      478,
+      660,
+      62,
+      82
+    ],
+    [
+      540,
+      660,
+      62,
+      82
+    ],
+    [
+      602,
+      660,
+      62,
+      82
+    ],
+    [
+      664,
+      660,
+      62,
+      82
+    ]
+  ],
+  "slot_drop_points": [
+    [
+      509,
+      701
+    ],
+    [
+      571,
+      701
+    ],
+    [
+      633,
+      701
+    ],
+    [
+      695,
+      701
+    ]
+  ]
+}

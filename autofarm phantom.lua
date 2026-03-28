@@ -1,0 +1,830 @@
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+local scriptVersion = "phantom-autofarm-r5-staged-safe"
+
+print("--- INICIANDO OSAKA " .. scriptVersion .. " (PHANTOM DEDICADO) ---")
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+
+local LP = Players.LocalPlayer
+local taskWait = task and task.wait or wait
+local taskSpawn = task and task.spawn or function(callback)
+	coroutine.wrap(callback)()
+end
+local zeroVector = Vector3.zero or Vector3.new(0, 0, 0)
+
+local autoFarm = false
+local scriptClosed = false
+local activeTween = nil
+local flyValue = Instance.new("CFrameValue")
+local movementConn = nil
+local loopThread = nil
+local watchPromptConn = nil
+local characterAddedConn = nil
+local basePos = nil
+local depositPendingReset = false
+local lastDepositCount = 0
+local orbBlacklist = {}
+local lastRespawnAt = 0
+
+local instantMove = true
+local flySpeed = 420
+local safeDepth = -75
+local settleTime = 0.03
+local orbTouchTime = 0.05
+local depositDistance = 6
+local promptRetryDelay = 0.08
+local orbRefreshDelay = 0.02
+local depositTargetCount = 100
+local postTouchCountPolls = 18
+local postTouchCountPollDelay = 0.05
+local orbApproachHeight = -24
+local depositApproachHeight = 3.0
+local depositRetreatOffset = -12
+local orbRetreatOffset = -75
+local remoteTouchAttempts = 3
+local orbBlacklistSeconds = 8
+local maxOrbDistance = 250
+local maxTravelStep = 85
+local maxStoredLogs = 250
+
+local storedLogs = {}
+local statusLabel
+local toggleButton
+local copyLogsButton
+local infoLabel
+
+local getCharacter
+local getHumanoid
+local getRoot
+local getDepositPrompt
+
+local function updateCopyLogsButton()
+	if copyLogsButton then
+		copyLogsButton.Text = "COPIAR LOGS (" .. tostring(#storedLogs) .. ")"
+	end
+end
+
+local function appendStoredLog(message)
+	table.insert(storedLogs, message)
+	if #storedLogs > maxStoredLogs then
+		table.remove(storedLogs, 1)
+	end
+	print(message)
+	if statusLabel then
+		statusLabel.Text = message
+	end
+	updateCopyLogsButton()
+end
+
+local function debugLog(eventName, details)
+	local message = string.format("[PHANTOM-AF][%.3f][%s] %s", os.clock(), tostring(eventName), tostring(details or ""))
+	appendStoredLog(message)
+end
+
+local function copyLogsToClipboard()
+	local payload = #storedLogs > 0 and table.concat(storedLogs, "\n") or "[PHANTOM-AF] no hay logs"
+	for _, copyFn in ipairs({setclipboard, toclipboard}) do
+		if type(copyFn) == "function" then
+			local ok = pcall(copyFn, payload)
+			if ok then
+				debugLog("COPY", "logs copiados")
+				return true
+			end
+		end
+	end
+	if type(Clipboard) == "table" and type(Clipboard.set) == "function" then
+		local ok = pcall(function()
+			Clipboard.set(payload)
+		end)
+		if ok then
+			debugLog("COPY", "logs copiados")
+			return true
+		end
+	end
+	debugLog("COPY_FAIL", "sin API de clipboard")
+	return false
+end
+
+local function safeIsA(instance, className)
+	local ok, result = pcall(function()
+		return instance and instance:IsA(className)
+	end)
+	return ok and result or false
+end
+
+local function safeName(instance)
+	local ok, value = pcall(function()
+		return instance.Name
+	end)
+	return ok and value or ""
+end
+
+local function safePath(instance)
+	if not instance then
+		return "nil"
+	end
+	local ok, path = pcall(function()
+		return instance:GetFullName()
+	end)
+	return ok and path or tostring(instance)
+end
+
+local function safeText(instance, property)
+	local ok, value = pcall(function()
+		return instance[property]
+	end)
+	return ok and type(value) == "string" and value or ""
+end
+
+local function getModelPosition(instance)
+	if not instance then
+		return nil
+	end
+	local ok, value = pcall(function()
+		if safeIsA(instance, "BasePart") then
+			return instance.Position
+		end
+		if safeIsA(instance, "Attachment") then
+			return instance.WorldPosition
+		end
+		if safeIsA(instance, "Model") then
+			return instance:GetPivot().Position
+		end
+		local model = instance:FindFirstAncestorWhichIsA("Model")
+		if model then
+			return model:GetPivot().Position
+		end
+		local part = instance:FindFirstAncestorWhichIsA("BasePart")
+		if part then
+			return part.Position
+		end
+		return nil
+	end)
+	return ok and value or nil
+end
+
+local function stopTween()
+	if activeTween then
+		pcall(function()
+			activeTween:Cancel()
+		end)
+		activeTween = nil
+	end
+end
+
+getCharacter = function()
+	return LP.Character
+end
+
+getHumanoid = function()
+	local character = getCharacter()
+	return character and character:FindFirstChildOfClass("Humanoid") or nil
+end
+
+getRoot = function()
+	local character = getCharacter()
+	return character and character:FindFirstChild("HumanoidRootPart") or nil
+end
+
+local function setStatus(text)
+	if infoLabel then
+		infoLabel.Text = text
+	end
+end
+
+local function setCollision(enabled)
+	local character = getCharacter()
+	if not character then
+		return
+	end
+	for _, descendant in ipairs(character:GetDescendants()) do
+		if safeIsA(descendant, "BasePart") then
+			descendant.CanCollide = enabled
+		end
+	end
+end
+
+local function resolveBasePosition()
+	local prompt = getDepositPrompt and getDepositPrompt() or nil
+	local promptPosition = prompt and getModelPosition(prompt)
+	if promptPosition then
+		return promptPosition
+	end
+	local root = getRoot()
+	return root and root.Position or nil
+end
+
+local function resolveTravelY(targetPos, forcedY)
+	local fallenLimit = workspace.FallenPartsDestroyHeight or -500
+	local minSafeY = fallenLimit + 25
+	local referencePos = basePos or resolveBasePosition() or targetPos
+	local safeY = forcedY or (referencePos.Y + safeDepth)
+	safeY = math.max(safeY, minSafeY)
+	return safeY
+end
+
+local function snapTo(goal)
+	local character = getCharacter()
+	local root = getRoot()
+	if not root then
+		return false
+	end
+	flyValue.Value = goal
+	pcall(function()
+		if character then
+			character:PivotTo(goal)
+		else
+			root.CFrame = goal
+		end
+	end)
+	root.AssemblyLinearVelocity = zeroVector
+	root.AssemblyAngularVelocity = zeroVector
+	return true
+end
+
+local function safeTravel(targetPos, finalYOffset, forcedSafeY)
+	local root = getRoot()
+	if not root then
+		return false
+	end
+	local safeY = resolveTravelY(targetPos, forcedSafeY)
+	local stage1 = CFrame.new(root.Position.X, safeY, root.Position.Z)
+	local stage3 = CFrame.new(targetPos.X, targetPos.Y + (finalYOffset or 0), targetPos.Z)
+	if not snapTo(stage1) then
+		return false
+	end
+	taskWait()
+	local startPos = Vector3.new(root.Position.X, safeY, root.Position.Z)
+	local targetSafePos = Vector3.new(targetPos.X, safeY, targetPos.Z)
+	local horizontalDistance = (Vector3.new(startPos.X, 0, startPos.Z) - Vector3.new(targetSafePos.X, 0, targetSafePos.Z)).Magnitude
+	local segments = math.max(1, math.ceil(horizontalDistance / math.max(maxTravelStep, 1)))
+	for stepIndex = 1, segments do
+		local alpha = stepIndex / segments
+		local waypoint = startPos:Lerp(targetSafePos, alpha)
+		if not snapTo(CFrame.new(waypoint.X, safeY, waypoint.Z)) then
+			return false
+		end
+		taskWait()
+	end
+	return snapTo(stage3)
+end
+
+local function retreatUnderPosition(targetPos, retreatOffset)
+	if not targetPos then
+		return false
+	end
+	local safeY = resolveTravelY(targetPos, targetPos.Y + (retreatOffset or depositRetreatOffset))
+	return snapTo(CFrame.new(targetPos.X, safeY, targetPos.Z))
+end
+
+local function startMovementAssist()
+	if movementConn then
+		return
+	end
+	local root = getRoot()
+	if root then
+		flyValue.Value = root.CFrame
+	end
+	movementConn = RunService.Stepped:Connect(function()
+		local rootPart = getRoot()
+		local humanoid = getHumanoid()
+		if not rootPart then
+			return
+		end
+		if autoFarm and humanoid and humanoid.Health > 0 and rootPart.Parent == getCharacter() then
+			setCollision(false)
+			rootPart.CFrame = flyValue.Value
+			rootPart.AssemblyLinearVelocity = zeroVector
+			rootPart.AssemblyAngularVelocity = zeroVector
+		end
+	end)
+end
+
+local function stopMovementAssist()
+	if movementConn then
+		movementConn:Disconnect()
+		movementConn = nil
+	end
+	setCollision(true)
+end
+
+local function moveTo(targetCFrame, speed)
+	local root = getRoot()
+	if not root then
+		return false
+	end
+	stopTween()
+	if instantMove then
+		return safeTravel(targetCFrame.Position, 0)
+	end
+	local distance = (root.Position - targetCFrame.Position).Magnitude
+	if distance <= 2 then
+		root.CFrame = targetCFrame
+		return true
+	end
+	local tweenInfo = TweenInfo.new(math.max(distance / math.max(speed or flySpeed, 1), 0.05), Enum.EasingStyle.Linear)
+	activeTween = TweenService:Create(root, tweenInfo, {CFrame = targetCFrame})
+	activeTween:Play()
+	local completed = false
+	local connection
+	connection = activeTween.Completed:Connect(function()
+		completed = true
+		connection:Disconnect()
+	end)
+	while autoFarm and getRoot() == root and not completed do
+		taskWait()
+	end
+	stopTween()
+	return autoFarm
+end
+
+local function resolveOrbPart(model)
+	if not model then
+		return nil
+	end
+	local hitbox = model:FindFirstChild("Hitbox")
+	if safeIsA(hitbox, "BasePart") then
+		return hitbox
+	end
+	local part = model:FindFirstChild("Part")
+	if safeIsA(part, "BasePart") then
+		return part
+	end
+	if safeIsA(model, "BasePart") then
+		return model
+	end
+	for _, descendant in ipairs(model:GetDescendants()) do
+		if safeIsA(descendant, "BasePart") then
+			return descendant
+		end
+	end
+	return nil
+end
+
+local function isBlacklisted(path)
+	local expiresAt = orbBlacklist[path]
+	if not expiresAt then
+		return false
+	end
+	if os.clock() >= expiresAt then
+		orbBlacklist[path] = nil
+		return false
+	end
+	return true
+end
+
+local function blacklistOrb(instance, reason)
+	local path = safePath(instance)
+	orbBlacklist[path] = os.clock() + orbBlacklistSeconds
+	debugLog("ORB_BLACKLIST", string.format("path=%s reason=%s", path, tostring(reason or "n/a")))
+end
+
+local function isOrbModel(instance)
+	local path = safePath(instance)
+	local name = safeName(instance)
+	if path:find("PhantomOrbParts", 1, true) then
+		return true
+	end
+	if name:match("^PhantomOrb%d+$") then
+		return true
+	end
+	return false
+end
+
+local function getNearestOrb()
+	local root = getRoot()
+	if not root then
+		return nil
+	end
+	local referencePos = basePos or resolveBasePosition() or root.Position
+	local maxOrbY = referencePos.Y + 40
+	local bestModel = nil
+	local bestPart = nil
+	local bestDistance = math.huge
+	for _, descendant in ipairs(workspace:GetDescendants()) do
+		if safeIsA(descendant, "Model") and isOrbModel(descendant) then
+			local path = safePath(descendant)
+			if not isBlacklisted(path) then
+				local part = resolveOrbPart(descendant)
+				if part then
+					local distance = (root.Position - part.Position).Magnitude
+					if distance <= maxOrbDistance and part.Position.Y <= maxOrbY and distance < bestDistance then
+						bestDistance = distance
+						bestModel = descendant
+						bestPart = part
+					end
+				end
+			end
+		end
+	end
+	return bestModel, bestPart, bestDistance
+end
+
+getDepositPrompt = function()
+	local phantomMap = workspace:FindFirstChild("PhantomMap")
+	local ghostCannon = phantomMap and phantomMap:FindFirstChild("GhostCannon")
+	local part = ghostCannon and ghostCannon:FindFirstChild("Part")
+	local prompts = part and part:FindFirstChild("Prompts")
+	local prompt = prompts and prompts:FindFirstChildOfClass("ProximityPrompt")
+	if prompt then
+		return prompt
+	end
+	for _, descendant in ipairs(workspace:GetDescendants()) do
+		if safeIsA(descendant, "ProximityPrompt") then
+			local actionText = string.lower(safeText(descendant, "ActionText"))
+			local objectText = string.lower(safeText(descendant, "ObjectText"))
+			local path = string.lower(safePath(descendant))
+			if actionText:find("deposit orbs", 1, true) or objectText:find("ghost cannon", 1, true) or path:find("ghostcannon", 1, true) then
+				return descendant
+			end
+		end
+	end
+	return nil
+end
+
+local function getHeldOrbCount()
+	local prompt = getDepositPrompt()
+	if not prompt then
+		return 0, nil
+	end
+	local actionText = safeText(prompt, "ActionText")
+	local amount = tonumber(string.match(actionText, "%((%d+)%)")) or 0
+	return amount, prompt
+end
+
+local function isDepositResetComplete()
+	if not depositPendingReset then
+		return true
+	end
+	local heldCount = getHeldOrbCount()
+	if heldCount == 0 or heldCount < lastDepositCount then
+		depositPendingReset = false
+		lastDepositCount = 0
+		debugLog("DEPOSIT_RESET", "contador actualizado")
+		return true
+	end
+	return false
+end
+
+local function waitForHeldCountUpdate(previousCount)
+	local bestCount = previousCount or 0
+	local bestPrompt = nil
+	local respawnDetected = false
+	for _ = 1, postTouchCountPolls do
+		if lastRespawnAt > 0 and os.clock() - lastRespawnAt <= 1 then
+			respawnDetected = true
+		end
+		local heldCount, prompt = getHeldOrbCount()
+		if heldCount > bestCount then
+			bestCount = heldCount
+			bestPrompt = prompt
+		end
+		if heldCount >= depositTargetCount then
+			return heldCount, prompt, respawnDetected
+		end
+		taskWait(postTouchCountPollDelay)
+	end
+	return bestCount, bestPrompt, respawnDetected
+end
+
+local function firePrompt(prompt)
+	if not prompt then
+		return false
+	end
+	if type(fireproximityprompt) == "function" then
+		local ok = pcall(function()
+			fireproximityprompt(prompt)
+		end)
+		if ok then
+			return true
+		end
+	end
+	local ok = pcall(function()
+		prompt:InputHoldBegin()
+		taskWait((prompt.HoldDuration or 0) + 0.1)
+		prompt:InputHoldEnd()
+	end)
+	return ok
+end
+
+local function tryTouch(part)
+	local root = getRoot()
+	if not root or not part then
+		return false
+	end
+	root.AssemblyLinearVelocity = zeroVector
+	root.AssemblyAngularVelocity = zeroVector
+	if type(firetouchinterest) == "function" then
+		-- Fire from current safe underground position — no vertical ascent needed
+		for _ = 1, remoteTouchAttempts do
+			pcall(function()
+				firetouchinterest(root, part, 0)
+				taskWait()
+				firetouchinterest(root, part, 1)
+			end)
+		end
+	else
+		-- Fallback: physically approach only when firetouchinterest unavailable
+		safeTravel(part.Position, orbApproachHeight)
+		root.CFrame = part.CFrame + Vector3.new(0, orbApproachHeight, 0)
+	end
+	retreatUnderPosition(part.Position, orbRetreatOffset)
+	taskWait(orbTouchTime)
+	return true
+end
+
+local function getPromptStandCFrame(prompt)
+	local position = getModelPosition(prompt) or getModelPosition(prompt.Parent)
+	if not position then
+		return nil
+	end
+	local root = getRoot()
+	local lookTarget = position
+	local approach = position + Vector3.new(0, 2.5, 0)
+	if root then
+		local direction = (root.Position - position)
+		if direction.Magnitude < 1 then
+			direction = Vector3.new(0, 0, -1)
+		end
+		approach = position + direction.Unit * depositDistance + Vector3.new(0, depositApproachHeight, 0)
+		lookTarget = position
+	end
+	return CFrame.lookAt(approach, lookTarget)
+end
+
+local function depositOrbs()
+	local heldCount, prompt = getHeldOrbCount()
+	if not prompt then
+		debugLog("DEPOSIT_FAIL", "no se encontro Ghost Cannon prompt")
+		return false
+	end
+	if heldCount < depositTargetCount then
+		debugLog("DEPOSIT_SKIP", string.format("held=%d target=%d", heldCount, depositTargetCount))
+		return false
+	end
+	local standCFrame = getPromptStandCFrame(prompt)
+	if standCFrame and not moveTo(standCFrame, flySpeed) then
+		return false
+	end
+	taskWait(settleTime)
+	local ok = firePrompt(prompt)
+	if ok then
+		depositPendingReset = true
+		lastDepositCount = heldCount
+		debugLog("DEPOSIT", string.format("held=%d path=%s action=%s", heldCount, safePath(prompt), safeText(prompt, "ActionText")))
+		local promptPosition = getModelPosition(prompt) or getModelPosition(prompt.Parent)
+		if promptPosition then
+			retreatUnderPosition(promptPosition, depositRetreatOffset)
+		end
+		return true
+	end
+	debugLog("DEPOSIT_FAIL", "no se pudo activar prompt")
+	return false
+end
+
+local function collectOrbCycle()
+	if depositPendingReset then
+		if not isDepositResetComplete() then
+			taskWait(promptRetryDelay)
+			return
+		end
+	end
+	local heldCount = getHeldOrbCount()
+	if heldCount >= depositTargetCount then
+		depositOrbs()
+		taskWait(promptRetryDelay)
+		return
+	end
+	local orbModel, orbPart, distance = getNearestOrb()
+	if not orbModel or not orbPart then
+		debugLog("ORB_WAIT", string.format("sin orbes phantom seguros held=%d/%d maxDist=%d", heldCount, depositTargetCount, maxOrbDistance))
+		taskWait(orbRefreshDelay)
+		return
+	end
+	if distance > maxOrbDistance then
+		debugLog("ORB_FAR_WAIT", string.format("held=%d/%d dist=%.1f max=%.1f", heldCount, depositTargetCount, distance, maxOrbDistance))
+		taskWait(orbRefreshDelay)
+		return
+	end
+	debugLog("ORB_TARGET", string.format("held=%d/%d dist=%.1f path=%s", heldCount, depositTargetCount, distance, safePath(orbModel)))
+	local approach = CFrame.new(orbPart.Position.X, resolveTravelY(orbPart.Position), orbPart.Position.Z)
+	if not moveTo(approach, flySpeed) then
+		return
+	end
+	taskWait(settleTime)
+	tryTouch(orbPart)
+	debugLog("ORB_TOUCH", safePath(orbPart))
+	taskWait(orbTouchTime)
+	local refreshedCount, _, respawnDetected = waitForHeldCountUpdate(heldCount)
+	if refreshedCount <= heldCount then
+		if respawnDetected then
+			debugLog("ORB_RETRY", string.format("path=%s reason=respawn durante confirmacion", safePath(orbModel)))
+			taskWait(orbRefreshDelay)
+			return
+		end
+		blacklistOrb(orbModel, "sin aumento de contador")
+		taskWait(orbRefreshDelay)
+		return
+	end
+	if refreshedCount >= depositTargetCount then
+		debugLog("ORB_CAP", string.format("held=%d/%d depositando ahora", refreshedCount, depositTargetCount))
+		depositOrbs()
+		taskWait(promptRetryDelay)
+		return
+	end
+end
+
+local function mainLoop()
+	while autoFarm and not scriptClosed do
+		local humanoid = getHumanoid()
+		local root = getRoot()
+		if not humanoid or humanoid.Health <= 0 or not root then
+			stopTween()
+			stopMovementAssist()
+			debugLog("WAIT", "esperando character")
+			taskWait(0.5)
+		else
+			startMovementAssist()
+			collectOrbCycle()
+		end
+	end
+	loopThread = nil
+	stopTween()
+	stopMovementAssist()
+	if toggleButton and not scriptClosed then
+		toggleButton.Text = "AUTO PHANTOM: OFF"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(45, 50, 55)
+	end
+	setStatus("Listo para farmear Phantom")
+end
+
+local function setAutoFarm(state)
+	autoFarm = state
+	if toggleButton then
+		toggleButton.Text = autoFarm and "AUTO PHANTOM: ON" or "AUTO PHANTOM: OFF"
+		toggleButton.BackgroundColor3 = autoFarm and Color3.fromRGB(55, 110, 70) or Color3.fromRGB(45, 50, 55)
+	end
+	if autoFarm then
+		basePos = resolveBasePosition() or basePos
+		setStatus("Juntando orbes hasta 100 para depositar en Ghost Cannon")
+		startMovementAssist()
+		if not loopThread then
+			loopThread = taskSpawn(mainLoop)
+		end
+		debugLog("RUN", "autofarm phantom activado")
+	else
+		stopTween()
+		stopMovementAssist()
+		debugLog("RUN", "autofarm phantom desactivado")
+	end
+end
+
+local function onCharacterAdded(character)
+	lastRespawnAt = os.clock()
+	debugLog("RESPAWN", safePath(character))
+	stopTween()
+	stopMovementAssist()
+	taskSpawn(function()
+		for _ = 1, 30 do
+			local root = getRoot()
+			local humanoid = getHumanoid()
+			if root and humanoid and humanoid.Health > 0 then
+				flyValue.Value = root.CFrame
+				if autoFarm then
+					startMovementAssist()
+				end
+				return
+			end
+			taskWait(0.1)
+		end
+	end)
+end
+
+characterAddedConn = LP.CharacterAdded:Connect(onCharacterAdded)
+
+local guiParent = (function()
+	local ok, result = pcall(function()
+		return gethui and gethui()
+	end)
+	if ok and result then
+		return result
+	end
+	return game:GetService("CoreGui")
+end)()
+
+local oldGui = guiParent:FindFirstChild("PhantomAutofarmGui")
+if oldGui then
+	oldGui:Destroy()
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "PhantomAutofarmGui"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = guiParent
+
+local frame = Instance.new("Frame")
+frame.Parent = screenGui
+frame.Size = UDim2.new(0, 360, 0, 185)
+frame.Position = UDim2.new(0.05, 0, 0.18, 0)
+frame.BackgroundColor3 = Color3.fromRGB(18, 20, 24)
+frame.Active = true
+frame.Draggable = true
+frame.BorderSizePixel = 0
+Instance.new("UICorner", frame)
+
+local title = Instance.new("TextLabel")
+title.Parent = frame
+title.Size = UDim2.new(1, -90, 0, 28)
+title.Position = UDim2.new(0, 10, 0, 8)
+title.BackgroundTransparency = 1
+title.Text = "PHANTOM AUTO " .. scriptVersion
+title.TextColor3 = Color3.new(1, 1, 1)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextXAlignment = Enum.TextXAlignment.Left
+
+local closeButton = Instance.new("TextButton")
+closeButton.Parent = frame
+closeButton.Size = UDim2.new(0, 70, 0, 26)
+closeButton.Position = UDim2.new(1, -80, 0, 9)
+closeButton.BackgroundColor3 = Color3.fromRGB(120, 45, 45)
+closeButton.Text = "CERRAR"
+closeButton.TextColor3 = Color3.new(1, 1, 1)
+closeButton.Font = Enum.Font.GothamBold
+closeButton.TextSize = 12
+closeButton.BorderSizePixel = 0
+Instance.new("UICorner", closeButton)
+
+statusLabel = Instance.new("TextLabel")
+statusLabel.Parent = frame
+statusLabel.Size = UDim2.new(1, -20, 0, 18)
+statusLabel.Position = UDim2.new(0, 10, 0, 42)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Autofarm Phantom listo"
+statusLabel.TextColor3 = Color3.fromRGB(215, 220, 225)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 12
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+local function makeButton(text, x, y, width)
+	local button = Instance.new("TextButton")
+	button.Parent = frame
+	button.Size = UDim2.new(0, width, 0, 28)
+	button.Position = UDim2.new(0, x, 0, y)
+	button.BackgroundColor3 = Color3.fromRGB(45, 50, 55)
+	button.Text = text
+	button.TextColor3 = Color3.new(1, 1, 1)
+	button.Font = Enum.Font.GothamBold
+	button.TextSize = 12
+	button.BorderSizePixel = 0
+	Instance.new("UICorner", button)
+	return button
+end
+
+toggleButton = makeButton("AUTO PHANTOM: ON", 10, 70, 170)
+copyLogsButton = makeButton("COPIAR LOGS (0)", 186, 70, 140)
+
+infoLabel = Instance.new("TextLabel")
+infoLabel.Parent = frame
+infoLabel.Size = UDim2.new(1, -20, 0, 42)
+infoLabel.Position = UDim2.new(0, 10, 0, 108)
+infoLabel.BackgroundTransparency = 1
+infoLabel.Text = "Modo competitivo: junta PhantomOrbs hasta 100 y deposita en Ghost Cannon. Este archivo no es el scanner."
+infoLabel.TextWrapped = true
+infoLabel.TextColor3 = Color3.fromRGB(185, 190, 198)
+infoLabel.Font = Enum.Font.Gotham
+infoLabel.TextSize = 11
+infoLabel.TextXAlignment = Enum.TextXAlignment.Left
+infoLabel.TextYAlignment = Enum.TextYAlignment.Top
+
+toggleButton.MouseButton1Click:Connect(function()
+	setAutoFarm(not autoFarm)
+end)
+
+copyLogsButton.MouseButton1Click:Connect(copyLogsToClipboard)
+
+closeButton.MouseButton1Click:Connect(function()
+	scriptClosed = true
+	setAutoFarm(false)
+	stopTween()
+	if characterAddedConn then
+		characterAddedConn:Disconnect()
+		characterAddedConn = nil
+	end
+	if watchPromptConn then
+		watchPromptConn:Disconnect()
+		watchPromptConn = nil
+	end
+	screenGui:Destroy()
+end)
+
+updateCopyLogsButton()
+debugLog("BOOT", string.format("version=%s Ghost Cannon=%s maxDist=%d safeDepth=%d orbRetreat=%d step=%d", scriptVersion, safePath(getDepositPrompt()), maxOrbDistance, safeDepth, orbRetreatOffset, maxTravelStep))
+basePos = resolveBasePosition() or basePos
+debugLog("BASE", tostring(basePos and string.format("(%.1f,%.1f,%.1f)", basePos.X, basePos.Y, basePos.Z) or "nil"))
+setAutoFarm(true)
