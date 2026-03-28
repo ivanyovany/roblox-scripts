@@ -54,6 +54,7 @@ local Config = {
     EmergencyGuardSeconds = 2.25,
     MinStartHealth = 50.0,
     MinRecoverHealth = 1.0,
+    MinHealthEmergency = 30.0,
     BurstMode = "SAFE_PROMPT_HEIGHT",
     BurstProbeFree = false,
     BurstFireEvery = 0.10,
@@ -1454,7 +1455,14 @@ table.insert(Threads, task.spawn(function()
                 local lastHP = hum:GetAttribute("LastHP") or currentHP 
                 if currentHP < lastHP and FSM.Phase ~= "IDLE" and FSM.Phase ~= "EMERGENCY" then 
                     Logger:Log("[TELEMETRY] HP_CHANGE: " .. tostring(lastHP) .. " -> " .. tostring(currentHP), Color3.new(1, 0, 0))
-                    if currentHP <= Config.MinRecoverHealth then
+                    -- MinHealthEmergency: abort to Home when HP is critically low, but NOT
+                    -- during BURST because the carry interaction may still succeed and aborting
+                    -- mid-burst wastes the attempt. In BURST the inner loop monitors HP independently.
+                    if currentHP <= Config.MinHealthEmergency and FSM.Phase ~= "BURST" then
+                        Logger:Log("[HP_EMERGENCY] HP bajo umbral de emergencia (" .. tostring(Config.MinHealthEmergency) .. "). Volviendo a Home.", Color3.new(1, 0.5, 0))
+                        Logger:Dump("HEALTH_EMERGENCY")
+                        FSM:TransitionTo("EMERGENCY", "Health Emergency Abort")
+                    elseif currentHP <= Config.MinRecoverHealth then
                         Logger:Dump("CRITICAL_DAMAGE") 
                         FSM:TransitionTo("EMERGENCY", "Critical Damage Abort") 
                     end
@@ -1478,19 +1486,30 @@ table.insert(Threads, task.spawn(function()
                 local folder = workspace:FindFirstChild("ActiveBrainrots")
                 if folder then
                     local bt, bp, md = nil, nil, math.huge
-                    for _, r in pairs(folder:GetChildren()) do 
-                        for _, rot in pairs(r:GetChildren()) do
-                            if rot:GetAttribute("Mutation") == Config.Mutacion then
-                                local tr = rot:FindFirstChild("Root"); local pr = rot:FindFirstChild("TakePrompt", true)
-                                if tr and pr and pr.Enabled and (not FSM:IsTargetCoolingDown(tr, pr)) then
-                                    local dx = hrp.Position.X - tr.Position.X
-                                    local dz = hrp.Position.Z - tr.Position.Z
-                                    local dXZ = math.sqrt(dx*dx + dz*dz)
-                                    if dXZ < md then md = dXZ; bt = tr; bp = pr end
-                                end
+
+                    -- Try a single candidate model for a matching brainrot target
+                    local function tryBrainrot(rot)
+                        if rot:GetAttribute("Mutation") == Config.Mutacion then
+                            local tr = rot:FindFirstChild("Root")
+                            local pr = rot:FindFirstChild("TakePrompt", true)
+                            if tr and pr and pr.Enabled and (not FSM:IsTargetCoolingDown(tr, pr)) then
+                                local dx = hrp.Position.X - tr.Position.X
+                                local dz = hrp.Position.Z - tr.Position.Z
+                                local dXZ = math.sqrt(dx*dx + dz*dz)
+                                if dXZ < md then md = dXZ; bt = tr; bp = pr end
                             end
-                        end 
+                        end
                     end
+
+                    for _, r in pairs(folder:GetChildren()) do
+                        -- depth-1: r itself may be a brainrot
+                        tryBrainrot(r)
+                        -- depth-2: children of r may be brainrots
+                        for _, rot in pairs(r:GetChildren()) do
+                            tryBrainrot(rot)
+                        end
+                    end
+
                     if bt then FarmRoutine(bt, bp) end
                 end
             end
@@ -1503,13 +1522,21 @@ table.insert(Threads, task.spawn(function()
     while task.wait(1.5) do
         if Config.Activo then continue end
         local folder = workspace:FindFirstChild("ActiveBrainrots"); if not folder then continue end
-        local currentMuts = {}; 
-        for _, r in pairs(folder:GetChildren()) do 
-            for _, rot in pairs(r:GetChildren()) do 
-                local m = rot:GetAttribute("Mutation"); 
-                if m and m ~= "None" then currentMuts[m] = true end 
-            end 
+        local currentMuts = {}
+
+        -- Collect mutations at depth-1 and depth-2 under ActiveBrainrots
+        local function collectMutation(rot)
+            local m = rot:GetAttribute("Mutation")
+            if m and m ~= "None" then currentMuts[m] = true end
         end
+
+        for _, r in pairs(folder:GetChildren()) do
+            collectMutation(r)
+            for _, rot in pairs(r:GetChildren()) do
+                collectMutation(rot)
+            end
+        end
+
         local keys = {}; for k in pairs(currentMuts) do table.insert(keys, k) end; table.sort(keys); 
         local cacheString = table.concat(keys, "|")
         if cacheString == lastMutsCache then continue end; lastMutsCache = cacheString
